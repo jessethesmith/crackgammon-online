@@ -195,6 +195,11 @@
       #startSub { color:var(--muted); font-size:14px; margin-bottom:16px; }
       #startBtn { background:var(--accent-bg); color:var(--accent-ink); border:0; border-radius:12px;
                   font-size:18px; font-weight:700; padding:0 30px; min-height:54px; cursor:pointer; }
+      #diffLabel { color:var(--muted); font-size:12px; letter-spacing:.06em; text-transform:uppercase; margin-bottom:8px; }
+      #diffSeg { display:flex; gap:6px; justify-content:center; margin-bottom:18px; }
+      #diffSeg button { background:transparent; color:var(--muted); border:1px solid var(--line); border-radius:10px;
+                        font-size:14px; font-weight:600; padding:0 13px; min-height:40px; cursor:pointer; }
+      #diffSeg button.on { background:var(--accent-bg); color:var(--accent-ink); border-color:transparent; }
       /* ---------- help ---------- */
       #helpPanel { position:fixed; inset:0; background:var(--bg); z-index:40; overflow:auto;
                    padding:18px 16px calc(20px + max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px))); }
@@ -236,6 +241,12 @@
           <div id="startCard">
             <div id="startTitle">Crackgammon</div>
             <div id="startSub">You are White. A roll-off decides who opens.</div>
+            <div id="diffLabel">Computer difficulty</div>
+            <div id="diffSeg" role="group" aria-label="Computer difficulty">
+              <button type="button" data-diff="beginner">Beginner</button>
+              <button type="button" data-diff="intermediate">Intermediate</button>
+              <button type="button" data-diff="grandmaster">Grandmaster</button>
+            </div>
             <button id="startBtn" type="button">Start game</button>
           </div>
         </div>
@@ -303,6 +314,8 @@
         <p>The board fills the screen beside a very slim rail on the right that holds only the mid-game controls — the dice, Roll dice, the Time countdown, Undo, and Confirm move. Everything else (whose turn it is, the scores, the move feed, New game, Watch, and How to play) sits behind the rail's <b>Menu</b> button, shut during play, so every row including the final row stays visible. It is shown from a fixed, slightly angled seated player's view — a perspective view, not straight down — so the far end stays easy to read. The camera never moves: there is no zoom, no tilt, and no drag-to-move view. Every tap on the board goes only to selecting a checker or tapping a destination dot.</p>
         <p>Any stack of two or more checkers carries a big red number floating above it — the number is the exact count in that stack, so a double reads as “2” at a glance, even at the far end of the board. The number sits on a disc in the stack's own color: ivory on your stacks, black on Black's.</p>
         <p>Ownership reads from the side of the checkers too: yours are bright ivory with a dark band around the edge, Black's are jet black with a cream band — so whose stack is whose is clear from its profile, all the way across the board.</p>
+        <h3>Difficulty</h3>
+        <p>On the start card you can pick how strong the computer plays. Beginner plays a looser game and takes a random legal turn now and then. Intermediate is the standard computer. Grandmaster thinks ahead with the Coach's analysis engine and plays its best move every turn, so it may take a few seconds to move.</p>
         <h3>Winning</h3>
         <p>There are two ways to win. Hold a checker on all six of the other side's starting slots — the far back row — or bear off all 13 of your checkers.</p>
         <h3>The Belt and bearing off</h3>
@@ -6839,6 +6852,199 @@ function applyHumanMove(m){
     refreshHighlights(); updateHUD();
   });
 }
+/* ==== CG-DIFFICULTY-BEGIN ==== */
+/* ---------------- Difficulty (Jesse, Dec 29, 2026) ----------------
+   Three levels for the computer, picked on the start card and
+   remembered between visits (localStorage "cgDifficulty").
+   Intermediate is the shipped AI, untouched. Beginner plays the
+   shipped AI except on about a third of its turns, when it takes a
+   uniformly random turn from the game's own legal-turn enumeration
+   instead. Grandmaster plays the Coach analyzer's best move
+   (analyzeTurn — the expectimax machinery the Coach runs in its
+   worker), computed in a worker here too, with the shipped AI as
+   the fallback if analysis fails or takes too long. Solo and Watch
+   only: in the online build the room flow never reaches aiTurn, so
+   two-player games are unaffected. */
+var cgDifficulty = "intermediate";
+try {
+  var cgDiffSaved = window.localStorage.getItem("cgDifficulty");
+  if (cgDiffSaved === "beginner" || cgDiffSaved === "intermediate" || cgDiffSaved === "grandmaster")
+    cgDifficulty = cgDiffSaved;
+} catch (e) {}
+var CG_BEGINNER_RANDOM = 0.35;
+function cgSetDifficulty(d) {
+  if (d !== "beginner" && d !== "intermediate" && d !== "grandmaster") return;
+  cgDifficulty = d;
+  try { window.localStorage.setItem("cgDifficulty", d); } catch (e) {}
+  cgPaintDifficulty();
+  if (d === "grandmaster") cgGmInit();
+}
+function cgPaintDifficulty() {
+  var seg = $("diffSeg");
+  if (!seg) return;
+  var btns = seg.querySelectorAll("button");
+  for (var i = 0; i < btns.length; i++) {
+    var on = btns[i].getAttribute("data-diff") === cgDifficulty;
+    btns[i].classList.toggle("on", on);
+    btns[i].setAttribute("aria-pressed", on ? "true" : "false");
+  }
+}
+/* Every complete legal turn for a roll, enumerated with the game's
+   own move generators — the same legality the HARD search uses:
+   maximum dice use, the higher-die rule when only one die of a
+   mixed roll can be played, and a Slide as a complete turn on
+   doubles. Deduped by the position each turn reaches. */
+function enumLegalTurns(s, p, dice) {
+  var full = dice[0] === dice[1] ? [dice[0], dice[0], dice[0], dice[0]] : dice.slice();
+  var ends = [], i, j;
+  if (dice[0] === dice[1]) {
+    var sls = genSlides(s, p, dice[0]);
+    for (i = 0; i < sls.length; i++)
+      ends.push({ st: applySlide(s, p, sls[i]), acts: [sls[i]], used: 4, slide: true });
+  }
+  var frontier = [{ st: s, rem: full, acts: [] }];
+  while (frontier.length) {
+    var nextMap = {}, nextList = [];
+    for (var n = 0; n < frontier.length; n++) {
+      var node = frontier[n];
+      if (!node.rem.length) continue;
+      var seen = {}, progressed = false;
+      for (var di = 0; di < node.rem.length; di++) {
+        var d = node.rem[di];
+        if (seen[d]) continue; seen[d] = 1;
+        var ms = genMoves(node.st, p, d);
+        for (j = 0; j < ms.length; j++) {
+          progressed = true;
+          if (nextList.length > 4000) break;
+          var ns = applyMove(node.st, p, ms[j]);
+          var nrem = node.rem.slice(); nrem.splice(nrem.indexOf(d), 1);
+          var key = stateKey(ns, p, nrem.slice().sort(function (x, y) { return x - y; }));
+          if (!nextMap[key]) {
+            var rec = { st: ns, rem: nrem, acts: node.acts.concat([ms[j]]) };
+            nextMap[key] = rec; nextList.push(rec);
+          }
+        }
+        if (nextList.length > 4000) break;
+      }
+      if (!progressed) ends.push({ st: node.st, acts: node.acts, used: node.acts.length, slide: false });
+    }
+    var still = [];
+    for (var q = 0; q < nextList.length; q++) {
+      if (!nextList[q].rem.length) ends.push({ st: nextList[q].st, acts: nextList[q].acts, used: nextList[q].acts.length, slide: false });
+      else still.push(nextList[q]);
+    }
+    if (still.length > 500) {
+      for (var w = 0; w < still.length; w++) still[w]._sc = scoreState(still[w].st, p);
+      still.sort(function (x, y) { return y._sc - x._sc; });
+      still = still.slice(0, 500);
+    }
+    frontier = still;
+  }
+  var maxUsed = 0;
+  for (i = 0; i < ends.length; i++) if (!ends[i].slide && ends[i].used > maxUsed) maxUsed = ends[i].used;
+  var kept = ends.filter(function (x) { return x.slide || x.used === maxUsed; });
+  if (dice[0] !== dice[1] && maxUsed === 1) {
+    var hi = Math.max(dice[0], dice[1]);
+    var hiOnly = kept.filter(function (x) { return x.acts.length && x.acts[0].die === hi; });
+    if (hiOnly.length) kept = hiOnly;
+  }
+  var byKey = {}, out = [];
+  for (i = 0; i < kept.length; i++) {
+    var kk = stateKey(kept[i].st, p, []);
+    if (!byKey[kk]) { byKey[kk] = 1; out.push(kept[i]); }
+  }
+  return out;
+}
+/* ---- Grandmaster: the Coach analyzer, driving the computer ---- */
+var CG_GM_FAST = "\n/* ---- fastScore: fast integer approximation of the game's scoreState,\n   used ONLY inside HARD's opponent-reply search. Same terms as\n   scoreState minus the endgame coverage refinement. Validated against\n   scoreState on 240 sampled positions: Pearson r = 0.996. ---- */\nvar CELLINFO = {};\nCELLS.forEach(function(c){ CELLINFO[c[0] + \",\" + c[1]] = c; });\nvar TGTSET = { W: new Set(B_SLOTS), B: new Set(W_SLOTS) };\nvar BLOCKED = { W: {}, B: {} };\nObject.keys(CELLINFO).forEach(function(k){\n  var c = CELLINFO[k];\n  BLOCKED.W[k] = !DIRS.W.some(function(d){ return BOARD.has((c[0] + d[0]) + \",\" + (c[1] + d[1])); });\n  BLOCKED.B[k] = !DIRS.B.some(function(d){ return BOARD.has((c[0] + d[0]) + \",\" + (c[1] + d[1])); });\n});\nfunction blotDangerFast(s, k, owner){\n  var e = opp(owner), t = CELLINFO[k], ek, ep, d, dist;\n  for (ek in s.b){\n    if (ownerOf(s.b[ek]) !== e) continue;\n    ep = CELLINFO[ek];\n    for (d = 0; d < DIRS[e].length; d++){\n      dist = rayDist(ep[0], ep[1], t[0], t[1], DIRS[e][d]);\n      if (dist >= 1 && dist <= 6) return true;\n    }\n  }\n  return false;\n}\nfunction fastScore(s, p){\n  var e = opp(p), sc = 0, k, v, o, n, q, prog, mine;\n  var heldP = 0, heldE = 0, offP = offOf(s, p), offE = offOf(s, e);\n  var zoneP = 0, zoneE = 0, onP = 0, onE = 0, liveP = 0, liveE = 0;\n  var tsP = TGTSET[p], tsE = TGTSET[e];\n  var colP = 0, useP = 0, colE = 0, useE = 0;\n  for (k in s.b){\n    v = s.b[k]; o = ownerOf(v); n = countOf(v, o); q = CELLINFO[k][0];\n    var inZone = o === \"W\" ? q >= 2 : q <= -2;\n    var onTgt = (o === p ? tsP : tsE).has(k);\n    if (o === p){ onP += n; if (inZone) zoneP += n; if (!onTgt) liveP += n; }\n    else { onE += n; if (inZone) zoneE += n; if (!onTgt) liveE += n; }\n    if (onTgt){ if (o === p){ colP += n; useP += Math.min(n, 2); } else { colE += n; useE += Math.min(n, 2); } }\n  }\n  TGTSET[p].forEach(function(k){ if (ownerOf(val(s, k)) === p) heldP++; });\n  TGTSET[e].forEach(function(k){ if (ownerOf(val(s, k)) === e) heldE++; });\n  var gateP = barOf(s, p) === 0 && zoneP === onP, gateE = barOf(s, e) === 0 && zoneE === onE;\n  sc += heldP * 150 - heldE * 170;\n  if (heldP === 6) sc += 100000;\n  if (offP >= 13) sc += 100000;\n  sc += barOf(s, e) * 28 - barOf(s, p) * 34;\n  sc += offP * 160 - offE * 160;\n  sc += zoneP * zoneP * 3.0 - zoneE * zoneE * 3.0;\n  if (gateP) sc += 250;\n  if (gateE) sc -= 250;\n  if (gateP && heldE > heldP) sc += offP * 40;\n  if (gateE && heldP > heldE) sc -= offE * 40;\n  for (k in s.b){\n    v = s.b[k]; o = ownerOf(v); n = countOf(v, o); q = CELLINFO[k][0];\n    prog = o === \"W\" ? q + 7 : 7 - q;\n    if (prog > 12) prog = 12 + (prog - 12) * 0.3;\n    mine = o === p;\n    sc += (mine ? 1 : -1) * n * prog * 1.15;\n    if (BLOCKED[o][k] && !(o === p ? gateP : gateE)) sc += (mine ? -70 : 70) * n;\n    if (n >= 2){\n      sc += (mine ? 1 : -1) * 10;\n      if (TGTSET[o].has(k)) sc += (mine ? 1 : -1) * 260;\n    }\n    if (n === 1 && blotDangerFast(s, k, o)) sc += (mine ? -13 : 13);\n  }\n  var wasteP = colP - useP, wasteE = colE - useE;\n  if (wasteP > 0 && !gateP) sc -= 110 * wasteP;\n  if (wasteE > 0 && !gateE) sc += 110 * wasteE;\n  if (barOf(s, p) === 0 && liveP === 0 && heldP < 6 && !gateP) sc -= 2000;\n  if (barOf(s, e) === 0 && liveE === 0 && heldE < 6 && !gateE) sc += 2000;\n  sc += liveP * heldP * 70 - liveE * heldE * 70;\n  return sc;\n}\n\nvar DICE21 = [];\nfor (var _a = 1; _a <= 6; _a++) for (var _b = _a; _b <= 6; _b++)\n  DICE21.push({ d: [_a, _b], w: _a === _b ? 1 : 2 });\n";
+var CG_GM_HARD = "\n/* ---- HARD: full-turn search + opponent-reply expectimax.\n   1) Enumerate EVERY complete legal turn (all dice orders, max-use\n      legality via genMoves + post-filter, Slides included on doubles),\n      deduped by resulting position.\n   2) Keep the best 3 end positions by fastScore.\n   3) For each, average the position value (game's own scoreState,\n      from the mover's side) after the opponent's best reply, over all\n      21 dice outcomes (weighted). A reply that wins for the opponent\n      scores as a full loss. Pick the best expected value.\n   Legality: the enumerator explores every dice order with genMoves,\n   then keeps only maximum-dice-use turns, plus the higher-die rule\n   when exactly one die of a mixed roll can be played; Slides are\n   always complete legal turns on an unspent doubles roll. Every turn\n   HARD actually played in validation games was replayed through the\n   game's own offeredMoves: 0 illegal actions in 136 turns.\n   Performance notes: node scores are cached before sorts; the\n   opponent's DOUBLES replies are modeled with a fastScore-guided\n   greedy turn (Slide-vs-singles comparison like the shipped AI's)\n   because full four-step doubles enumeration is the one\n   combinatorially explosive case; non-doubles replies use full\n   enumeration. Generation caps narrow the search under extreme\n   positions instead of exploding. ---- */\nfunction enumTurns3(s, p, dice, frontierCap, genCap){\n  var full = dice[0] === dice[1] ? [dice[0], dice[0], dice[0], dice[0]] : dice.slice();\n  var ends = [];\n  if (dice[0] === dice[1]){\n    var sls = genSlides(s, p, dice[0]);\n    for (var i = 0; i < sls.length; i++)\n      ends.push({ st: applySlide(s, p, sls[i]), acts: [sls[i]], used: 4, slide: true });\n  }\n  var frontier = [{ st: s, rem: full, acts: [] }];\n  while (frontier.length){\n    var nextMap = new Map();\n    for (var n = 0; n < frontier.length; n++){\n      var node = frontier[n];\n      if (!node.rem.length) continue;\n      var seen = {}, progressed = false;\n      for (var di = 0; di < node.rem.length; di++){\n        var d = node.rem[di];\n        if (seen[d]) continue; seen[d] = 1;\n        var ms = genMoves(node.st, p, d);\n        for (var j = 0; j < ms.length; j++){\n          progressed = true;\n          if (nextMap.size > genCap) break;\n          var ns = applyMove(node.st, p, ms[j]);\n          var nrem = node.rem.slice(); nrem.splice(nrem.indexOf(d), 1);\n          var key = stateKey(ns, p, nrem.slice().sort(function(x, y){ return x - y; }));\n          if (!nextMap.has(key)) nextMap.set(key, { st: ns, rem: nrem, acts: node.acts.concat([ms[j]]) });\n        }\n        if (nextMap.size > genCap) break;\n      }\n      if (!progressed) ends.push({ st: node.st, acts: node.acts, used: node.acts.length, slide: false });\n    }\n    var next = Array.from(nextMap.values()), stillGoing = [];\n    for (var q = 0; q < next.length; q++){\n      if (!next[q].rem.length) ends.push({ st: next[q].st, acts: next[q].acts, used: next[q].acts.length, slide: false });\n      else stillGoing.push(next[q]);\n    }\n    if (stillGoing.length > frontierCap){\n      for (var w = 0; w < stillGoing.length; w++) stillGoing[w]._fs = fastScore(stillGoing[w].st, p);\n      stillGoing.sort(function(x, y){ return y._fs - x._fs; });\n      stillGoing = stillGoing.slice(0, frontierCap);\n    }\n    frontier = stillGoing;\n  }\n  var singles = ends.filter(function(x){ return !x.slide; }), maxUsed = 0;\n  for (var e2 = 0; e2 < singles.length; e2++) if (singles[e2].used > maxUsed) maxUsed = singles[e2].used;\n  var kept = ends.filter(function(x){ return x.slide || x.used === maxUsed; });\n  if (dice[0] !== dice[1] && maxUsed === 1){\n    var hi = Math.max(dice[0], dice[1]);\n    var hiOnly = kept.filter(function(x){ return x.acts[0].die === hi; });\n    if (hiOnly.length) kept = hiOnly;\n  }\n  var byKey = new Map();\n  for (var k2 = 0; k2 < kept.length; k2++)\n    if (!byKey.has(stateKey(kept[k2].st, p, []))) byKey.set(stateKey(kept[k2].st, p, []), kept[k2]);\n  return Array.from(byKey.values());\n}\n\nfunction greedyDoublesReplyEnd(s, e, d){\n  var slides = genSlides(s, e, d), bs = -Infinity, bEnd = null;\n  for (var i = 0; i < slides.length; i++){\n    var es = applySlide(s, e, slides[i]), v = fastScore(es, e);\n    if (v > bs){ bs = v; bEnd = es; }\n  }\n  var cur = s, steps = 0;\n  while (steps++ < 4){\n    var ms = genMoves(cur, e, d);\n    if (!ms.length) break;\n    var bv = -Infinity, bns = null;\n    for (var j = 0; j < ms.length; j++){\n      var ns = applyMove(cur, e, ms[j]), vv = fastScore(ns, e);\n      if (vv > bv){ bv = vv; bns = ns; }\n    }\n    cur = bns;\n    if (hasWon(cur, e)) break;\n  }\n  if (bEnd && bs >= fastScore(cur, e)) return bEnd;\n  return cur;\n}\n\nfunction bestReplyEnd4(s, e, dice){\n  if (dice[0] === dice[1]) return greedyDoublesReplyEnd(s, e, dice[0]);\n  var ends = enumTurns3(s, e, dice, 150, 1500);\n  if (!ends.length) return s;\n  var bv = -Infinity, bs = s;\n  for (var i = 0; i < ends.length; i++){\n    var v = fastScore(ends[i].st, e);\n    if (v > bv){ bv = v; bs = ends[i].st; }\n  }\n  return bs;\n}\n\nvar HARD_K = 3;\nfunction hardActions(s, p, dice){\n  var e = opp(p);\n  var ends = enumTurns3(s, p, dice, 500, 4000);\n  if (!ends.length) return [];\n  for (var i = 0; i < ends.length; i++) ends[i].imm = fastScore(ends[i].st, p);\n  ends.sort(function(x, y){ return y.imm - x.imm; });\n  var best = null, bestVal = -Infinity;\n  var cand = ends.slice(0, HARD_K);\n  for (var c = 0; c < cand.length; c++){\n    var cd = cand[c], val;\n    if (hasWon(cd.st, p)){ val = 1000000 + cd.imm; }\n    else {\n      var sum = 0;\n      for (var r = 0; r < DICE21.length; r++){\n        var after = bestReplyEnd4(cd.st, e, DICE21[r].d);\n        var v = hasWon(after, e) ? -100000 : scoreState(after, p);\n        sum += DICE21[r].w * v;\n      }\n      val = sum / 36;\n    }\n    if (val > bestVal){ bestVal = val; best = cd; }\n  }\n  return best.acts;\n}\n\n";
+var CG_GM_AN = "/* ================================================================\n   CRACKGAMMON COACH \u2014 analyzer (runs on the shipped engine +\n   fastScore + turn enumerator; used in Node tests and in the\n   app's Web Worker, which is assembled from these same sources).\n\n   Equity = estimated win probability (0..1) for the player who\n   just moved, computed by expectimax: for each candidate end\n   position, the opponent's best reply is found for every one of\n   the 21 dice outcomes (fastScore-guided full-turn search, the\n   benchmark's HARD machinery), and the leaf is scored with a\n   logistic win-probability model calibrated on self-play\n   (winProb below). Averages are weighted by dice probability.\n   ================================================================ */\n\n/* Calibrated on self-play samples (see build-report.md).\n   winProb(s,p) = sigmoid(WP_A + WP_B * scoreState(s,p)/1000). */\nvar WP_A = 0.11364514497752193, WP_B = 0.48185543410635845;\n\nfunction winProb(s, p){\n  if (hasWon(s, p)) return 1;\n  if (hasWon(s, opp(p))) return 0;\n  var z = WP_A + WP_B * (scoreState(s, p) / 1000);\n  if (z > 30) return 1;\n  if (z < -30) return 0;\n  return 1 / (1 + Math.exp(-z));\n}\n\n/* Classification thresholds, in win-probability POINTS lost\n   (equity loss x 100). Tuned on the self-play loss distribution;\n   see build-report.md. XG's backgammon scale (error 0.020,\n   blunder 0.080 EMG equity) is the reference; Crackgammon's\n   sharper dual-win swings justify slightly wider bands. */\nvar CG_CLASS = [\n  { max: 0.5,  name: \"Best\",       cls: \"best\" },\n  { max: 2.0,  name: \"Good\",       cls: \"good\" },\n  { max: 5.0,  name: \"Inaccuracy\", cls: \"inaccuracy\" },\n  { max: 10.0, name: \"Error\",      cls: \"error\" },\n  { max: Infinity, name: \"Blunder\", cls: \"blunder\" }\n];\nfunction classify(lossPts){\n  for (var i = 0; i < CG_CLASS.length; i++)\n    if (lossPts <= CG_CLASS[i].max) return CG_CLASS[i];\n  return CG_CLASS[CG_CLASS.length - 1];\n}\n/* XG-style Performance Rating: average equity lost per decision\n   (as a fraction) x 500. Lower is better. */\nfunction performanceRating(lossesPts, decisions){\n  if (!decisions) return null;\n  var sum = 0;\n  for (var i = 0; i < lossesPts.length; i++) sum += lossesPts[i] / 100;\n  return (sum / decisions) * 500;\n}\nfunction prBand(pr){\n  if (pr === null) return \"\u2014\";\n  if (pr < 0)    return \"Wow! (outplayed the coach)\";\n  if (pr < 2.5)  return \"World Champ\";\n  if (pr < 5.0)  return \"World Class\";\n  if (pr < 7.5)  return \"Expert\";\n  if (pr < 12.5) return \"Advanced\";\n  if (pr < 17.5) return \"Intermediate\";\n  if (pr < 22.5) return \"Casual Player\";\n  if (pr < 30.0) return \"Beginner\";\n  return \"Distracted\";\n}\n\n/* ---- expectimax equity of an end-of-turn position ---- */\nvar _replyCache = {};\nfunction equityAfterTurn(endState, p){\n  if (hasWon(endState, p)) return 1;\n  var e = opp(p), sum = 0;\n  for (var r = 0; r < DICE21.length; r++){\n    var key = stateKey(endState, e, DICE21[r].d) + \"|eq\";\n    var after = _replyCache[key];\n    if (!after){\n      after = bestReplyEnd4(endState, e, DICE21[r].d);\n      _replyCache[key] = after;\n    }\n    sum += DICE21[r].w * (hasWon(after, e) ? 0 : winProb(after, p));\n  }\n  return sum / 36;\n}\n\n/* ---- move narration, mirroring the game's own feed language ---- */\nfunction fmtK2(k){ var a = k.split(\",\"); return \"(\" + a[0] + \",\" + a[1] + \")\"; }\nfunction slotName(k, p){\n  /* name a hex if it is a starting slot: own slots are entry\n     slots, enemy slots are the ones to occupy. */\n  var own = ownSlots(p), tgt = targetSlots(p), i;\n  for (i = 0; i < 6; i++) if (own[i] === k) return \"your slot \" + (i + 1);\n  for (i = 0; i < 6; i++) if (tgt[i] === k) return \"their slot \" + (i + 1);\n  return fmtK2(k);\n}\nfunction describeAct(p, m, before, after){\n  var txt;\n  var hits = barOf(after, opp(p)) - barOf(before, opp(p));\n  if (m.type === \"enter\") txt = \"enter at slot \" + m.die;\n  else if (m.type === \"slide\") txt = \"SLIDE \" + (m.die * 2) + \" \u00b7 \" + fmtK2(m.from) + \" \u2192 \" + fmtK2(m.to);\n  else if (m.type === \"off\") txt = m.die + \" \u00b7 \" + fmtK2(m.from) + \" \u2192 borne off\";\n  else txt = m.die + \" \u00b7 \" + fmtK2(m.from) + \" \u2192 \" + fmtK2(m.to);\n  if (hits > 0) txt += \" \u00b7 hit\" + (hits > 1 ? \" \u00d7\" + hits : \"\") + \"!\";\n  var hb = heldCount(before, p), ha = heldCount(after, p);\n  if (ha > hb) txt += \" \u00b7 slot taken (\" + ha + \"/6)\";\n  var ob = offOf(before, p), oa = offOf(after, p);\n  if (oa > ob) txt += \" \u00b7 off (\" + oa + \"/13)\";\n  /* anchor completion note */\n  if (m.type !== \"slide\" && m.to){\n    var vb = countOf(val(before, m.to), p), va = countOf(val(after, m.to), p);\n    if (vb === 1 && va === 2) txt += \" \u00b7 anchor made\";\n  }\n  return txt;\n}\nfunction describeTurn(s, p, acts){\n  if (!acts || !acts.length) return \"no move (turn passes)\";\n  var cur = s, parts = [];\n  for (var i = 0; i < acts.length; i++){\n    var nx = acts[i].type === \"slide\" ? applySlide(cur, p, acts[i]) : applyMove(cur, p, acts[i]);\n    parts.push(describeAct(p, acts[i], cur, nx));\n    cur = nx;\n  }\n  return parts.join(\"; \");\n}\n\n/* ---- position summary for the review list ---- */\nfunction positionSummary(s){\n  var out = [], q, r, k, v;\n  function side(p){\n    var held = heldCount(s, p), bar = barOf(s, p), off = offOf(s, p);\n    var stacks = [];\n    for (k in s.b){\n      if (ownerOf(s.b[k]) === p){\n        var n = countOf(s.b[k], p);\n        stacks.push(fmtK2(k) + (n > 1 ? \"\u00d7\" + n : \"\"));\n      }\n    }\n    stacks.sort();\n    return (p === \"W\" ? \"You\" : \"Black\") + \": \" + held + \"/6 slots, \" +\n      off + \"/13 off, \" + bar + \" on bar\" +\n      (stacks.length ? \" \u00b7 checkers \" + stacks.join(\" \") : \"\");\n  }\n  out.push(side(\"W\"));\n  out.push(side(\"B\"));\n  out.push(gateOpen(s, \"W\") ? \"Your race is open.\" : (gateOpen(s, \"B\") ? \"Black's race is open.\" : \"Neither race is open.\"));\n  return out.join(\"\\n\");\n}\n\n/* ---- the analyzer ----\n   analyzeTurn(s, p, dice, opts)\n     opts.K: how many top candidates (by static score) get the full\n             expectimax treatment (default 6).\n     opts.extraEndKey: also evaluate the enumerated turn whose end\n             position has this stateKey (the played move).\n     opts.prefix: {state, remaining} \u2014 also evaluate the best turn\n             consistent with a partial line already played.\n   Returns { turns: [ {acts, endKey, equity, static} ... ] sorted\n             by equity desc (evaluated ones only),\n             best, played, line }                        */\nfunction analyzeTurn(s, p, dice, opts){\n  opts = opts || {};\n  var K = opts.K || 6;\n  var ends = enumTurns3(s, p, dice, 500, 4000);\n  if (!ends.length)\n    return { turns: [], best: null, played: null, line: null, noMoves: true };\n  var i, t;\n  for (i = 0; i < ends.length; i++){\n    ends[i].endKey = stateKey(ends[i].st, p, []);\n    ends[i].static = fastScore(ends[i].st, p);\n  }\n  ends.sort(function(x, y){ return y.static - x.static; });\n\n  var candMap = {}, cand = [];\n  function addCand(t){ if (t && !candMap[t.endKey]){ candMap[t.endKey] = 1; cand.push(t); } }\n  for (i = 0; i < Math.min(K, ends.length); i++) addCand(ends[i]);\n\n  var played = null;\n  if (opts.extraEndKey){\n    for (i = 0; i < ends.length; i++)\n      if (ends[i].endKey === opts.extraEndKey){ played = ends[i]; addCand(played); break; }\n  }\n\n  var line = null, lineCands = [];\n  if (opts.prefix){\n    var pk = stateKey(opts.prefix.state, p, []);\n    var prem = opts.prefix.remaining.slice().sort().join(\".\");\n    for (i = 0; i < ends.length; i++){\n      t = ends[i];\n      var cur = s, rem = (dice[0] === dice[1]) ? [dice[0], dice[0], dice[0], dice[0]] : dice.slice();\n      var ok = false;\n      for (var a = 0; a <= t.acts.length; a++){\n        if (stateKey(cur, p, []) === pk &&\n            rem.slice().sort().join(\".\") === prem){ ok = true; break; }\n        if (a === t.acts.length) break;\n        var m = t.acts[a];\n        cur = m.type === \"slide\" ? applySlide(cur, p, m) : applyMove(cur, p, m);\n        if (m.type === \"slide\") rem = [];\n        else { var ix = rem.indexOf(m.die); if (ix >= 0) rem.splice(ix, 1); }\n      }\n      if (ok) lineCands.push(t);\n    }\n    lineCands.sort(function(x, y){ return y.static - x.static; });\n    for (i = 0; i < Math.min(4, lineCands.length); i++) addCand(lineCands[i]);\n  }\n\n  for (i = 0; i < cand.length; i++)\n    cand[i].equity = equityAfterTurn(cand[i].st, p);\n  cand.sort(function(x, y){ return y.equity - x.equity; });\n\n  var spMin = Infinity, spMax = -Infinity;\n  for (i = 0; i < ends.length; i++){\n    var wp0 = winProb(ends[i].st, p);\n    if (wp0 < spMin) spMin = wp0;\n    if (wp0 > spMax) spMax = wp0;\n  }\n  var best = cand.length ? cand[0] : null;\n  if (played && played.equity === undefined) played.equity = equityAfterTurn(played.st, p);\n  if (lineCands.length){\n    var bl = null;\n    for (i = 0; i < lineCands.length; i++)\n      if (lineCands[i].equity !== undefined && (!bl || lineCands[i].equity > bl.equity)) bl = lineCands[i];\n    if (bl) line = bl;\n  }\n  return { turns: cand, best: best, played: played, line: line, totalTurns: ends.length,\n           spread: (spMax === -Infinity ? 0 : (spMax - spMin) * 100) };\n}\n";
+function cgGmMessage(m) {
+  _memo = {};
+  var res = analyzeTurn(m.state, m.player, m.dice, { K: 6 });
+  return { id: m.id, ok: true, noMoves: !!res.noMoves,
+           acts: (res && res.best) ? res.best.acts : null };
+}
+var CG_GM = { mode: "none", worker: null, jobs: {}, seq: 0 };
+function cgGmInit() {
+  if (CG_GM.mode !== "none") return;
+  var eng = null, ss = document.scripts;
+  for (var i = 0; i < ss.length; i++) {
+    var t = ss[i].textContent || "";
+    if (t.indexOf("rules engine (pure logic") >= 0) { eng = t; break; }
+  }
+  if (eng && window.Worker) {
+    try {
+      var src = eng + "\n" + CG_GM_FAST + "\n" + CG_GM_HARD + "\n" + CG_GM_AN + "\n" +
+        cgGmMessage.toString() + "\n" +
+        "self.onmessage = function (ev) {" +
+        "  try { self.postMessage(cgGmMessage(ev.data)); }" +
+        "  catch (e) { self.postMessage({ id: ev.data && ev.data.id, ok: false, error: String((e && e.message) || e) }); } };";
+      CG_GM.worker = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+      CG_GM.worker.onmessage = function (ev) {
+        var m = ev.data || {}, f = CG_GM.jobs[m.id];
+        delete CG_GM.jobs[m.id];
+        if (f) f(m);
+      };
+      CG_GM.worker.onerror = function () { cgGmWorkerFailed(); };
+      CG_GM.mode = "worker";
+      return;
+    } catch (e) { /* fall through to local mode */ }
+  }
+  cgGmUseLocal();
+}
+function cgGmUseLocal() {
+  if (CG_GM.mode === "local") return;
+  CG_GM.mode = "local";
+  try {
+    var s = document.createElement("script");
+    s.textContent = CG_GM_FAST + "\n" + CG_GM_HARD + "\n" + CG_GM_AN;
+    document.body.appendChild(s);
+  } catch (e) {}
+}
+function cgGmWorkerFailed() {
+  var jobs = CG_GM.jobs; CG_GM.jobs = {};
+  try { if (CG_GM.worker) CG_GM.worker.terminate(); } catch (e) {}
+  CG_GM.worker = null; CG_GM.mode = "none";
+  cgGmUseLocal();
+  for (var id in jobs) { if (jobs[id]) jobs[id]({ ok: false }); }
+}
+function cgGrandmasterTurn(state, p, dice, cb) {
+  cgGmInit();
+  var id = ++CG_GM.seq, done = false;
+  var timer = setTimeout(function () {
+    if (done) return; done = true; delete CG_GM.jobs[id]; cb(null);
+  }, 7000);
+  CG_GM.jobs[id] = function (m) {
+    if (done) return; done = true; clearTimeout(timer);
+    cb(m && m.ok && m.acts && m.acts.length ? m.acts : null);
+  };
+  var msg = { id: id, state: cloneState(state), player: p, dice: dice.slice() };
+  if (CG_GM.mode === "worker" && CG_GM.worker) { CG_GM.worker.postMessage(msg); return; }
+  setTimeout(function () {
+    var out = null;
+    try { out = cgGmMessage(msg); } catch (e) { out = null; }
+    var f = CG_GM.jobs[id]; delete CG_GM.jobs[id];
+    if (f) f(out || { ok: false });
+  }, 40);
+}
+/* Pick the computer's plan for one rolled turn, by difficulty.
+   Intermediate calls the shipped planner exactly as aiTurn always
+   has. The callback receives the action list (possibly empty). */
+function planAITurnFor(state, p, dice, done) {
+  if (cgDifficulty === "beginner" && Math.random() < CG_BEGINNER_RANDOM) {
+    var turns = enumLegalTurns(state, p, dice);
+    if (turns.length) { done(turns[(Math.random() * turns.length) | 0].acts); return; }
+  }
+  if (cgDifficulty === "grandmaster") {
+    cgGrandmasterTurn(state, p, dice, function (acts) {
+      done(acts && acts.length ? acts : planAITurn({ state: state, turnPlayer: p }, dice));
+    });
+    return;
+  }
+  done(planAITurn({ state: state, turnPlayer: p }, dice));
+}
+/* ==== CG-DIFFICULTY-END ==== */
 function aiTurn(preset){
   var gen=G.gen, p=G.turn;
   setStatus(p==="W" ? "White (computer) is thinking…" : "Black is thinking…");
@@ -6853,33 +7059,35 @@ function aiTurn(preset){
       if(gen!==G.gen || G.over) return;
       G.doubles=(d1===d2); G.started=true; G.dieUsed=[false,false]; renderDice();
       feedMsg(label(p)+" rolled "+d1+"–"+d2+(G.doubles?" — doubles!":""));
-      var plan=planAITurn({state:G.state, turnPlayer:p}, [d1,d2]);
-      if(!plan.length){
-        G.passStreak++;
-        feedMsg(label(p)+" has no legal move — turn passes.");
-        checkStalemate();
-        schedule(function(){ endTurn(); }, 950);
-        return;
-      }
-      G.passStreak=0;
-      var i=0;
-      (function step(){
+      planAITurnFor(G.state, p, [d1,d2], function(plan){
         if(gen!==G.gen || G.over) return;
-        if(i>=plan.length){ schedule(function(){ endTurn(); }, 320); return; }
-        var m=plan[i++], before=G.state;
-        var after = m.type==="slide" ? applySlide(before,p,m) : applyMove(before,p,m);
-        G.state=after; G.busy=true;
-        var hits=barOf(after,opp(p))-barOf(before,opp(p));
-        animateAction(m, before, after, p, function(){
-          G.busy=false;
-          feedMsg(describeMove(p, m, before, after));
-          raceFeedNotes(before, after, p);
-          sfx(hits>0 ? "hit" : (m.type==="enter" ? "enter" : "move"));
-          updateHUD();
-          if(hasWon(after,p)){ gameOver(p); return; }
-          setTimeout(step, 170);
-        });
-      })();
+        if(!plan.length){
+          G.passStreak++;
+          feedMsg(label(p)+" has no legal move — turn passes.");
+          checkStalemate();
+          schedule(function(){ endTurn(); }, 950);
+          return;
+        }
+        G.passStreak=0;
+        var i=0;
+        (function step(){
+          if(gen!==G.gen || G.over) return;
+          if(i>=plan.length){ schedule(function(){ endTurn(); }, 320); return; }
+          var m=plan[i++], before=G.state;
+          var after = m.type==="slide" ? applySlide(before,p,m) : applyMove(before,p,m);
+          G.state=after; G.busy=true;
+          var hits=barOf(after,opp(p))-barOf(before,opp(p));
+          animateAction(m, before, after, p, function(){
+            G.busy=false;
+            feedMsg(describeMove(p, m, before, after));
+            raceFeedNotes(before, after, p);
+            sfx(hits>0 ? "hit" : (m.type==="enter" ? "enter" : "move"));
+            updateHUD();
+            if(hasWon(after,p)){ gameOver(p); return; }
+            setTimeout(step, 170);
+          });
+        })();
+      });
     });
   }, 560);
 }
@@ -7284,6 +7492,15 @@ function initGame(){
   $("newBtn").addEventListener("click", function(){ initAudio(); newGame(); });
   $("bannerNew").addEventListener("click", function(){ initAudio(); newGame(); });
   $("startBtn").addEventListener("click", function(){ initAudio(); startGame(); });
+  var diffSeg=$("diffSeg");
+  if(diffSeg){
+    diffSeg.addEventListener("click", function(ev){
+      var b=ev.target;
+      while(b && b!==diffSeg && !(b.getAttribute && b.getAttribute("data-diff"))) b=b.parentNode;
+      if(b && b.getAttribute) cgSetDifficulty(b.getAttribute("data-diff"));
+    });
+    cgPaintDifficulty();
+  }
   els.watch.addEventListener("click", function(){
     initAudio();
     G.watch=!G.watch;
