@@ -222,8 +222,8 @@
   <button class="cg-tab" id="cgTabHelp" type="button">How to Play</button>
   <button class="cg-tab" id="cgTabCoach" type="button">Coach</button>
   <button class="cg-tab" id="cgTabOnline" type="button">Online</button>
-  <button class="cg-tab" id="cgFullBtn" type="button" style="flex:0 0 auto;padding:10px 14px;">Full screen</button>
-  <button class="cg-tab" id="cgShareBtn" type="button" style="flex:0 0 auto;padding:10px 14px;">Share</button>
+  <button class="cg-tab" id="cgFullBtn" type="button">Full screen</button>
+  <button class="cg-tab" id="cgShareBtn" type="button">Share</button>
 </header>
 <button id="cgExitPill" type="button">Exit full screen</button>
 
@@ -7603,6 +7603,13 @@ if(typeof window!=="undefined" && typeof THREE!=="undefined" && document.getElem
     padding: 10px 0; border-radius: 10px; cursor: pointer;
     -webkit-user-select: none; user-select: none; }
   .cg-tab.cg-active { background: #d9a441; border-color: #d9a441; color: #191104; }
+  .cg-tab { min-width: 0; }
+  .cg-brand { min-width: 0; }
+  @media (max-width: 600px) {
+    .cg-brand { font-size: 11px; letter-spacing: .05em; padding: 0 6px 0 2px; }
+    .cg-tab { font-size: 13px; padding: 10px 1px; }
+    #cgFullBtn, #cgShareBtn { white-space: nowrap; }
+  }
   body.cg-theater #cgBar { display: none !important; }
   #cgExitPill { display: none; position: fixed; right: 10px; bottom: 10px; z-index: 999;
     background: rgba(17,22,29,.88); color: #e8e4da; border: 1px solid #2a3340; border-radius: 999px;
