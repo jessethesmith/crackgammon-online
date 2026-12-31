@@ -189,7 +189,7 @@ function applyMove(s,p,m){
   addChecker(ns,p,m.to,1);
   return ns;
 }
-/* THE SLIDE: a pair of exactly 2 slides 2*dieValue in one straight
+/* THE SLIDE: a pair of exactly 2 slides dieValue (the number on one die, ruling Dec 31, 2026) in one straight
    forward line; lone enemy checkers on the path are hit; an enemy
    anchor (2+) anywhere in the path BLOCKS the Slide outright — it
    can neither hop over one nor land on one (ruling Dec 26, 2026).
@@ -197,7 +197,7 @@ function applyMove(s,p,m){
    Every path hex must be on the board. */
 function genSlides(s,p,dieValue){
   if(barOf(s,p)>0) return []; /* bar first: no Slide while a checker is on the bar */
-  var out=[], dist=dieValue*2, dirs=DIRS[p], k, parts, q, r, d, step;
+  var out=[], dist=dieValue, dirs=DIRS[p], k, parts, q, r, d, step;
   for(k in s.b){
     if(ownerOf(s.b[k])!==p || countOf(s.b[k],p)!==2) continue;
     parts=k.split(","); q=+parts[0]; r=+parts[1];
@@ -531,7 +531,7 @@ function runSelfTests(withSim){
     });
     genSlides({b:{"-3,0":2,"3,0":-2}, barW:0, barB:0},"W",die).forEach(function(m){
       var a=m.from.split(","), b=m.to.split(",");
-      if(+b[0]-+a[0]!==die*2) noSide=false;
+      if(+b[0]-+a[0]!==die) noSide=false;
     });
   });
   t("no sideways moves: every move and Slide advances the full die toward the enemy", noSide);
@@ -545,11 +545,11 @@ function runSelfTests(withSim){
   t("entry: lone enemy on the slot is hit to the bar", !!seAfter && seAfter.barB===1 && seAfter.barW===0 && seAfter.b[W_SLOTS[2]]===1);
   /* slide */
   var ss={b:{"-3,0":2, "-1,0":-1, "0,0":-2}, barW:0, barB:0};
-  var sl=genSlides(ss,"W",2);
+  var sl=genSlides(ss,"W",4);
   t("slide: an enemy anchor mid-path blocks the Slide in that direction",
     sl.filter(function(m){ return m.to==="1,0"; }).length===0);
   var ssHit={b:{"-3,0":2, "-1,0":-1, "0,0":-1}, barW:0, barB:0};
-  var slHit=genSlides(ssHit,"W",2).filter(function(m){ return m.to==="1,0"; });
+  var slHit=genSlides(ssHit,"W",4).filter(function(m){ return m.to==="1,0"; });
   t("slide: with only enemy singles in the path the Slide is offered", slHit.length===1);
   if(slHit.length){
     var ssA=applySlide(ssHit,"W",slHit[0]);
@@ -557,7 +557,7 @@ function runSelfTests(withSim){
     t("slide: pair lands whole", ssA.b["1,0"]===2 && !ssA.b["-3,0"]);
   }
   var ssOwn={b:{"-3,0":2, "-1,0":2, "0,0":-1}, barW:0, barB:0};
-  var slOwn=genSlides(ssOwn,"W",2).filter(function(m){ return m.to==="1,0"; });
+  var slOwn=genSlides(ssOwn,"W",4).filter(function(m){ return m.to==="1,0"; });
   t("slide: the pair's own anchor mid-path does not block the Slide", slOwn.length===1);
   if(slOwn.length){
     var ssOA=applySlide(ssOwn,"W",slOwn[0]);
@@ -569,36 +569,36 @@ function runSelfTests(withSim){
   var ssBar={b:{"-3,0":2}, barW:1, barB:0};
   t("slide: never available while a checker is on the bar", genSlides(ssBar,"W",2).length===0);
   var ssEdge={b:{"5,0":2}, barW:0, barB:0};
-  t("slide: cannot run past the board edge", genSlides(ssEdge,"W",2).filter(function(m){
+  t("slide: cannot run past the board edge", genSlides(ssEdge,"W",4).filter(function(m){
     var a=m.from.split(","), dx=DIRS.W.some(function(dd){ return m.to===(+a[0]+dd[0]*4)+","+(+a[1]+dd[1]*4); });
     return dx; }).length===0);
   /* ---- doubles Slide, offered as a legal move of the roll ----
      Regression tests for the reported glitch: pairs on the board and
-     a double-2s roll must offer the Slide (the full dice sum, 4)
+     a double-2s roll must offer the Slide (the number on one die, 2)
      through the same move generation the game offers moves from —
      offeredMoves, which computeAllowed consumes — for BOTH colors,
      alongside the ordinary peel of one checker off the pair. */
   var d2w={b:{"-3,0":2, "-1,0":-1, "0,1":-2}, barW:0, barB:0, offW:0, offB:0};
   var offD2W=offeredMoves(d2w,"W",[2,2,2,2]);
-  var slideD2W=offD2W.filter(function(m){ return m.type==="slide" && m.from==="-3,0" && m.to==="1,0"; });
+  var slideD2W=offD2W.filter(function(m){ return m.type==="slide" && m.from==="-3,0" && m.to==="-1,0"; });
   t("double 2s: the Slide is offered for a White pair", slideD2W.length===1);
   t("double 2s: peeling one checker off the White pair with a 2 is offered too",
     offD2W.some(function(m){ return m.type==="move" && m.from==="-3,0" && m.die===2; }));
   if(slideD2W.length){
     var d2wA=applySlide(d2w,"W",slideD2W[0]);
-    t("double 2s: the White Slide executes — pair lands whole 4 forward", d2wA.b["1,0"]===2 && !d2wA.b["-3,0"]);
+    t("double 2s: the White Slide executes — pair lands whole 2 forward", d2wA.b["-1,0"]===2 && !d2wA.b["-3,0"]);
     t("double 2s: the White Slide hits the lone enemy on its path", d2wA.barB===1);
     t("double 2s: the enemy anchor off the path is untouched", d2wA.b["0,1"]===-2);
   }
   var d2b={b:{"3,0":-2, "1,0":1, "0,-1":2}, barW:0, barB:0, offW:0, offB:0};
   var offD2B=offeredMoves(d2b,"B",[2,2,2,2]);
-  var slideD2B=offD2B.filter(function(m){ return m.type==="slide" && m.from==="3,0" && m.to==="-1,0"; });
+  var slideD2B=offD2B.filter(function(m){ return m.type==="slide" && m.from==="3,0" && m.to==="1,0"; });
   t("double 2s: the Slide is offered for a Black pair", slideD2B.length===1);
   t("double 2s: peeling one checker off the Black pair with a 2 is offered too",
     offD2B.some(function(m){ return m.type==="move" && m.from==="3,0" && m.die===2; }));
   if(slideD2B.length){
     var d2bA=applySlide(d2b,"B",slideD2B[0]);
-    t("double 2s: the Black Slide executes — pair lands whole 4 forward", d2bA.b["-1,0"]===-2 && !d2bA.b["3,0"]);
+    t("double 2s: the Black Slide executes — pair lands whole 2 forward", d2bA.b["1,0"]===-2 && !d2bA.b["3,0"]);
     t("double 2s: the Black Slide hits the lone enemy on its path", d2bA.barW===1);
     t("double 2s: the enemy anchor off the path is untouched", d2bA.b["0,-1"]===2);
   }
@@ -706,7 +706,7 @@ function runSelfTests(withSim){
   var boS={b:{}, barW:0, barB:0, offW:11, offB:0};
   boS.b["6,-1"]=2;
   t("bear-off: the Slide can never bear a pair off, even with the race open",
-    genSlides(boS,"W",1).length===0 && genSlides(boS,"W",3).length===0);
+    genSlides(boS,"W",1).concat(genSlides(boS,"W",3)).every(function(m){ return !!m.to && BOARD.has(m.to); }));
   var boB={b:{}, barW:0, barB:0, offW:0, offB:11};
   boB.b["-7,1"]=-1; boB.b["-6,1"]=-1;
   t("bear-off: mirrored for Black — exact dice bear off White's end, and an oversize die may not pass the farthest checker",
@@ -795,17 +795,17 @@ function runSelfTests(withSim){
   })());
   var anS={b:{"3,-1":2}, barW:0, barB:0}; anS.b[B_SLOTS[0]]=-3;
   t("anchors everywhere: a Slide cannot land on an anchored starting-slot stack",
-    genSlides(anS,"W",2).filter(function(m){ return m.to===B_SLOTS[0]; }).length===0);
+    genSlides(anS,"W",4).filter(function(m){ return m.to===B_SLOTS[0]; }).length===0);
   var anS2={b:{"2,-1":2}, barW:0, barB:0}; anS2.b["6,-1"]=-2;
   t("anchors everywhere: a Slide cannot land on an anchored second-row stack",
-    genSlides(anS2,"W",2).filter(function(m){ return m.to==="6,-1"; }).length===0);
+    genSlides(anS2,"W",4).filter(function(m){ return m.to==="6,-1"; }).length===0);
   var anP={b:{"3,-1":2}, barW:0, barB:0}; anP.b["6,-1"]=-2;
   t("anchors everywhere: a Slide whose path crosses an anchored back-row stack is blocked, and the stack stands",
-    genSlides(anP,"W",2).filter(function(m){ return m.to===B_SLOTS[0]; }).length===0 &&
+    genSlides(anP,"W",4).filter(function(m){ return m.to===B_SLOTS[0]; }).length===0 &&
     anP.b["6,-1"]===-2 && anP.barB===0);
   var anP2={b:{"-3,1":-2}, barW:0, barB:0}; anP2.b["-6,1"]=2;
   t("anchors everywhere: mirrored — a Black Slide cannot land on or cross White's anchored back-row stack",
-    genSlides(anP2,"B",2).filter(function(m){ return m.to===W_SLOTS[0]; }).length===0 &&
+    genSlides(anP2,"B",4).filter(function(m){ return m.to===W_SLOTS[0]; }).length===0 &&
     anP2.b["-6,1"]===2 && anP2.barW===0);
   t("anchors everywhere: no move application sends a whole back-row stack to the bar", (function(){
     /* applyMove/applySlide only ever hit a lone checker: even a
@@ -870,7 +870,7 @@ function runSelfTests(withSim){
   })());
   t("stacking: a Slide may land on an own pair, making a stack of 4", (function(){
     var ss={b:{"-3,0":2, "1,0":2}, barW:0, barB:0, offW:0, offB:0};
-    var sl=genSlides(ss,"W",2).filter(function(m){ return m.to==="1,0"; });
+    var sl=genSlides(ss,"W",4).filter(function(m){ return m.to==="1,0"; });
     return sl.length===1 && applySlide(ss,"W",sl[0]).b["1,0"]===4;
   })());
   t("stacking: a Black stack grows past two the same way", (function(){
