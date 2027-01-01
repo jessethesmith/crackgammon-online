@@ -189,6 +189,23 @@
       #startGate { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
                    background:rgba(8,12,16,.48); z-index:6; }
       #startGate[hidden] { display:none; }
+      /* ---------- play lock (Jesse, Dec 31, 2026) ----------
+         Once a game has started, the play surface must not scroll:
+         a drag on it is a play gesture, never a page pan. Before this
+         lock, only the canvas had touch-action:none, so a drag that
+         started on the top bar or the control rail was still a legal
+         pan gesture for the browser and could scroll whatever hosts
+         the game (the itch page around the frame, or a page the game
+         is embedded in). startGame() puts cg-play-lock on <html>;
+         setupGame() takes it off when the board is back at the Start
+         gate. The Help and Coach panels, the in-game help, the menu
+         drawer and the move feed are separate scrollers and keep
+         their internal scrolling via the pan-y rules below. */
+      html.cg-play-lock { overflow:hidden; }
+      html.cg-play-lock body { touch-action:none; }
+      html.cg-play-lock #cgHelp, html.cg-play-lock #cgCoach,
+      html.cg-play-lock #helpPanel, html.cg-play-lock #morePanel,
+      html.cg-play-lock #feed { touch-action:pan-y; }
       #startCard { background:var(--panel); border:1px solid var(--line); border-radius:20px; box-shadow:var(--shadow);
                    padding:26px 30px; text-align:center; max-width:84%; }
       #startTitle { font-family:Georgia, "Times New Roman", serif; font-size:30px; margin-bottom:6px; }
@@ -7150,6 +7167,7 @@ function setupGame(){
   setStatus("Press Start game to begin.");
   setInfo("You play White, from the near end. Hold all six of Black's starting slots, or bear off all 13 of your checkers, to win.");
   var gate=$("startGate"); if(gate) gate.hidden=false;
+  document.documentElement.classList.remove("cg-play-lock");
   refreshHighlights(); updateHUD();
 }
 /* The Start gate (Jesse, Dec 28, 2026): a fresh board waits here —
@@ -7157,6 +7175,7 @@ function setupGame(){
 function startGame(){
   if(G.phase!=="prestart" || G.over) return;
   var gate=$("startGate"); if(gate) gate.hidden=true;
+  document.documentElement.classList.add("cg-play-lock");
   rollOff();
 }
 function newGame(){
@@ -8537,6 +8556,7 @@ if(typeof window!=="undefined" && typeof THREE!=="undefined" && document.getElem
   function enterOnlineBoard() {
     stopTurnClock();
     var gate=$("startGate"); if(gate) gate.hidden=true;
+    document.documentElement.classList.add("cg-play-lock");
     if (G.watch) {
       G.watch = false;
       if (els.watch) { els.watch.classList.remove("on"); els.watch.textContent = "Watch"; }
